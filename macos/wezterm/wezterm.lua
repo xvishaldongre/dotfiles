@@ -3,6 +3,53 @@ local act = wezterm.action
 
 local config = {}
 
+-- Notes workspace, toggled with Ctrl+O (see open_notes below).
+-- It lives in its own workspace, so it behaves like a separate session that
+-- fills the terminal; only NeoVim runs there and tab/split creation is
+-- disabled while it is active.
+local notes_workspace = "notes"
+local notes_vault = wezterm.home_dir .. "/shared"
+
+-- True while the active window is the locked-down notes workspace.
+local function notes_active(window)
+	local ok, ws = pcall(function()
+		return window:active_workspace()
+	end)
+	return ok and ws == notes_workspace
+end
+
+-- The workspace Ctrl+O should return to: the last one recorded before entering
+-- notes, persisted across config reloads, falling back to "default" when it no
+-- longer exists.
+local function notes_previous_workspace()
+	local saved = wezterm.GLOBAL.notes_last_workspace
+	if type(saved) ~= "string" then
+		return nil
+	end
+	local ok, names = pcall(function()
+		return wezterm.mux.get_workspace_names()
+	end)
+	if not ok then
+		return saved
+	end
+	for _, name in ipairs(names) do
+		if name == saved then
+			return saved
+		end
+	end
+	return nil
+end
+
+-- Run a key assignment only when the notes workspace is not active.
+local function outside_notes(action)
+	return wezterm.action_callback(function(window, pane)
+		if notes_active(window) then
+			return
+		end
+		window:perform_action(action, pane)
+	end)
+end
+
 -- Tokyo Night accents, picked to match the old tmux status line
 local palette = {
 	blue = "#7aa2f7",
@@ -11,6 +58,9 @@ local palette = {
 	text = "#c0caf5",
 	clear = "rgba(0, 0, 0, 0)",
 }
+
+-- Nerd Font lock glyph (nf-fa-lock, U+F023); shown while notes is locked down.
+local lock_icon = "\239\128\163"
 
 -- WezTerm cannot centre its tab bar natively. When true, the first tab gets a
 -- left padding that is recomputed on every tab bar repaint, which puts the tab
@@ -21,6 +71,12 @@ local center_tabs = true
 -- Cmd+W: close the current pane first, then the current tab, and never the
 -- last tab (that would close the window and quit WezTerm).
 local function close_tab(window, pane)
+	-- In the notes workspace the last tab may close: that is how you leave once
+	-- nvim quits. Everywhere else, never close the last tab.
+	if notes_active(window) then
+		window:perform_action(act.CloseCurrentPane({ confirm = true }), pane)
+		return
+	end
 	if #window:active_tab():panes() > 1 then
 		window:perform_action(act.CloseCurrentPane({ confirm = true }), pane)
 		return
@@ -42,6 +98,9 @@ end
 
 -- New tab in the current directory
 local function new_tab(window, pane)
+	if notes_active(window) then
+		return
+	end
 	local uri = pane:get_current_working_dir()
 	window:perform_action(
 		act.SpawnCommandInNewTab({
@@ -83,6 +142,9 @@ end
 
 -- Create a session (workspace) and ask for its name
 local function new_session(window, pane)
+	if notes_active(window) then
+		return
+	end
 	local cwd = nil
 	local uri = pane:get_current_working_dir()
 	if uri then
@@ -106,19 +168,37 @@ local function new_session(window, pane)
 	)
 end
 
--- Toggle the "notes" session and back, like common/tmux/toggle-notes.sh.
-local notes_workspace = "notes"
-local last_workspace = nil
+-- Notes: Ctrl+O toggles the notes workspace.
+-- Opening it spawns NeoVim directly on the Obsidian vault (no shell), loads
+-- obsidian.nvim and opens today's daily note. Quitting nvim closes the window
+-- and drops you back into the session you came from; Ctrl+O while inside just
+-- switches back without restarting nvim.
+local notes_open = "lua local ok = pcall(function() "
+	.. "require('lazy').load({plugins={'obsidian.nvim'}}); "
+	.. "local ws; for _,w in ipairs(Obsidian.workspaces) do if w.name=='notes' then ws=w end end; "
+	.. "if ws then require('obsidian.workspace').set(ws) end; "
+	.. "vim.cmd('ObsidianToday') "
+	.. "end); "
+	.. "if not ok then local f = vim.fn.expand('~/shared/notes/daily/') .. os.date('%Y-%m-%d') .. '.md'; "
+	.. "vim.cmd('edit ' .. vim.fn.fnameescape(f)) end"
 
-local function toggle_notes(window, pane)
-	local active = window:active_workspace()
-	if active == notes_workspace then
-		local target = last_workspace or "default"
-		window:perform_action(act.SwitchToWorkspace({ name = target }), pane)
-	else
-		last_workspace = active
-		window:perform_action(act.SwitchToWorkspace({ name = notes_workspace }), pane)
+local function open_notes(window, pane)
+	if notes_active(window) then
+		window:perform_action(act.SwitchToWorkspace({ name = notes_previous_workspace() or "default" }), pane)
+		return
 	end
+
+	wezterm.GLOBAL.notes_last_workspace = window:active_workspace()
+	window:perform_action(
+		act.SwitchToWorkspace({
+			name = notes_workspace,
+			spawn = {
+				cwd = notes_vault,
+				args = { "nvim", "-c", notes_open },
+			},
+		}),
+		pane
+	)
 end
 
 -- Session switcher: workspaces (sessions) plus zoxide paths, like
@@ -137,6 +217,9 @@ local function choice(color, icon, text)
 end
 
 local function session_switcher(window, pane)
+	if notes_active(window) then
+		return
+	end
 	local choices = {
 		{
 			id = "new",
@@ -271,6 +354,9 @@ local function sync_left_status(window)
 end
 
 local function enter_prefix(window, pane)
+	if notes_active(window) then
+		return
+	end
 	window:perform_action(
 		act.ActivateKeyTable({
 			name = "prefix",
@@ -291,6 +377,8 @@ config = {
 	-- Native WezTerm: tmux is no longer started.
 	-- To go back to tmux, comment the next line and uncomment the one after it.
 	default_prog = { "zsh", "-l" },
+	-- Close a pane as soon as its process (e.g. nvim) exits.
+	exit_behavior = "Close",
 	-- default_prog = { "zsh", "-l", "-c", "tmux new-session -A -s 0" },
 	adjust_window_size_when_changing_font_size = false,
 	color_scheme = "tokyonight_night",
@@ -366,7 +454,7 @@ config = {
 	keys = {
 		--- application ---
 		{ key = "q", mods = "CMD", action = act.QuitApplication },
-		{ key = "n", mods = "CMD", action = act.SpawnWindow },
+		{ key = "n", mods = "CMD", action = outside_notes(act.SpawnWindow) },
 		{ key = "r", mods = "CMD", action = act.ReloadConfiguration },
 
 		--- sessions (workspaces): Alt+; was the tmux session popup ---
@@ -383,8 +471,8 @@ config = {
 		{ key = "LeftArrow", mods = "CMD|SHIFT", action = act.MoveTabRelative(-1) },
 
 		--- panes: same letters as the old tmux prefix ---
-		{ key = "d", mods = "CMD", action = act.SplitVertical({ domain = "CurrentPaneDomain" }) },
-		{ key = "D", mods = "CMD|SHIFT", action = act.SplitHorizontal({ domain = "CurrentPaneDomain" }) },
+		{ key = "d", mods = "CMD", action = outside_notes(act.SplitVertical({ domain = "CurrentPaneDomain" })) },
+		{ key = "D", mods = "CMD|SHIFT", action = outside_notes(act.SplitHorizontal({ domain = "CurrentPaneDomain" })) },
 		{ key = "h", mods = "CMD", action = act.ActivatePaneDirection("Left") },
 		{ key = "j", mods = "CMD", action = act.ActivatePaneDirection("Down") },
 		{ key = "k", mods = "CMD", action = act.ActivatePaneDirection("Up") },
@@ -399,8 +487,8 @@ config = {
 
 		--- tmux prefix (Ctrl+Space) ---
 		{ key = "Space", mods = "CTRL", action = wezterm.action_callback(enter_prefix) },
-		--- notes toggle (Ctrl+O in the old tmux config) ---
-		{ key = "o", mods = "CTRL", action = wezterm.action_callback(toggle_notes) },
+		--- notes: open NeoVim on the Obsidian vault ---
+		{ key = "o", mods = "CTRL", action = wezterm.action_callback(open_notes) },
 
 		--- clipboard ---
 		{ key = "c", mods = "CMD", action = act.CopyTo("ClipboardAndPrimarySelection") },
@@ -568,9 +656,11 @@ end)
 wezterm.on("update-status", function(window, pane)
 	pcall(remember_columns, window, pane)
 	sync_left_status(window)
+	local ws = window:active_workspace()
+	local locked = ws == notes_workspace
 	window:set_right_status(wezterm.format({
 		{ Foreground = { Color = palette.green } },
-		{ Text = " " .. window:active_workspace() .. " " },
+		{ Text = locked and (" " .. lock_icon .. " " .. ws .. " ") or (" " .. ws .. " ") },
 	}))
 end)
 
